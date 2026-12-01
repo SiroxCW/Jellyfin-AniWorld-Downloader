@@ -125,9 +125,6 @@ public class FilmoService : StreamingSiteService
     /// <inheritdoc />
     protected override Regex SearchFilterPattern => UnusedPattern;
 
-    /// <inheritdoc />
-    protected override Regex BrowseItemPattern => UnusedPattern;
-
     /// <summary>
     /// Placeholder pattern for inherited members that filmo.to does not use
     /// (all base implementations that consume these are overridden here).
@@ -215,7 +212,6 @@ public class FilmoService : StreamingSiteService
             {
                 new() { Url = seriesUrl, Number = 0 },
             },
-            HasMovies = false,
         };
     }
 

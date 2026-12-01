@@ -19,10 +19,11 @@ public static class PathHelper
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>
-    /// Regex to extract movie number from a movie URL.
+    /// Regex to extract the film number from an aniworld film URL. aniworld's film section is
+    /// season 0 (/anime/{slug}/staffel-0/episode-{n}); it was /filme/film-{n} in the former layout.
     /// </summary>
     public static readonly Regex MovieFromUrl = new(
-        @"/filme/film-(?<num>\d+)",
+        @"/anime/[^/]+/staffel-0/episode-(?<num>\d+)|/filme/film-(?<num>\d+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>
@@ -81,14 +82,15 @@ public static class PathHelper
 
     /// <summary>
     /// Regex to extract the series slug from a URL.
-    /// Supports /anime/stream/{slug} (aniworld), /serie/{slug} (s.to) and /movies/{slug} (filmo.to).
+    /// Supports /anime/{slug} (aniworld, formerly /anime/stream/{slug}), /serie/{slug} (s.to)
+    /// and /movies/{slug} (filmo.to).
     /// </summary>
     public static readonly Regex SeriesSlugFromUrl = new(
-        @"/(?:anime/stream|serie|movies)/(?<slug>[^/?\#]+)",
+        @"/(?:anime(?:/stream)?|serie|movies)/(?<slug>[^/?\#]+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>
-    /// Returns true when the URL points to a movie (aniworld/s.to movie page or a filmo.to movie page).
+    /// Returns true when the URL points to a movie (aniworld film or a movie site page).
     /// </summary>
     public static bool IsMovieUrl(string url)
     {
@@ -97,7 +99,7 @@ public static class PathHelper
 
     /// <summary>
     /// Returns true when the URL is a standalone movie on filmo.to, filmpalast.to,
-    /// megakino or moflix. Excludes aniworld/s.to films, which belong to a series.
+    /// megakino or moflix. Excludes aniworld films, which belong to a series.
     /// </summary>
     public static bool IsMovieSiteUrl(string url)
     {
@@ -178,17 +180,7 @@ public static class PathHelper
     {
         var safeName = SanitizeFileName(seriesTitle);
 
-        var seMatch = SeasonEpisodeFromUrl.Match(episodeUrl);
-        if (seMatch.Success)
-        {
-            var season = int.Parse(seMatch.Groups["season"].Value);
-            var episode = int.Parse(seMatch.Groups["episode"].Value);
-            var seasonFolder = $"Season {season:D2}";
-            var fileName = $"{safeName} - S{season:D2}E{episode:D2}.mkv";
-
-            return Path.Combine(basePath, safeName, seasonFolder, fileName);
-        }
-
+        // Checked before the season/episode pattern: aniworld films are season 0 episodes.
         var movieMatch = MovieFromUrl.Match(episodeUrl);
         if (movieMatch.Success)
         {
@@ -202,6 +194,17 @@ public static class PathHelper
             var fileName = $"{safeName} - S00E{num:D2}.mkv";
 
             return Path.Combine(basePath, safeName, "Specials", fileName);
+        }
+
+        var seMatch = SeasonEpisodeFromUrl.Match(episodeUrl);
+        if (seMatch.Success)
+        {
+            var season = int.Parse(seMatch.Groups["season"].Value);
+            var episode = int.Parse(seMatch.Groups["episode"].Value);
+            var seasonFolder = $"Season {season:D2}";
+            var fileName = $"{safeName} - S{season:D2}E{episode:D2}.mkv";
+
+            return Path.Combine(basePath, safeName, seasonFolder, fileName);
         }
 
         // moflix series episodes: /titles/{id}/season/{s}/episodes/{e}

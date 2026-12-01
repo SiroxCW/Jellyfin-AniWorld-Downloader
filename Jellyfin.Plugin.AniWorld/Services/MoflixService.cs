@@ -86,9 +86,6 @@ public class MoflixService : StreamingSiteService
     /// <inheritdoc />
     protected override Regex SearchFilterPattern => UnusedPattern;
 
-    /// <inheritdoc />
-    protected override Regex BrowseItemPattern => UnusedPattern;
-
     // ── CSRF + API helpers ───────────────────────────────────────────
 
     /// <summary>
@@ -308,7 +305,6 @@ public class MoflixService : StreamingSiteService
             Description = description,
             Genres = genres,
             Seasons = seasons.OrderBy(s => s.Number).ToList(),
-            HasMovies = false,
         };
     }
 

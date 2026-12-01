@@ -780,11 +780,9 @@ public class AniWorldController : ControllerBase
         }
 
         // Also handle movies if they exist
-        if (seriesInfo.HasMovies)
+        if (!string.IsNullOrEmpty(seriesInfo.MoviesUrl))
         {
-            var movieUrl = request.SeriesUrl.TrimEnd('/') + "/filme";
-            var svc = GetService(source);
-            var movies = await svc.GetEpisodesAsync(movieUrl, cancellationToken).ConfigureAwait(false);
+            var movies = await service.GetEpisodesAsync(seriesInfo.MoviesUrl, cancellationToken).ConfigureAwait(false);
 
             foreach (var ep in movies)
             {

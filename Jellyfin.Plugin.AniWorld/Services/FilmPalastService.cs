@@ -104,9 +104,6 @@ public class FilmPalastService : StreamingSiteService
     /// <inheritdoc />
     protected override Regex SearchFilterPattern => UnusedPattern;
 
-    /// <inheritdoc />
-    protected override Regex BrowseItemPattern => UnusedPattern;
-
     // ── Search ───────────────────────────────────────────────────────
 
     /// <summary>
@@ -166,7 +163,6 @@ public class FilmPalastService : StreamingSiteService
             {
                 new() { Url = seriesUrl, Number = 0 },
             },
-            HasMovies = false,
         };
     }
 

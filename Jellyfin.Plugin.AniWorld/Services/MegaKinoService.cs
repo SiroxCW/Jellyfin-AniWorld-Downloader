@@ -114,9 +114,6 @@ public class MegaKinoService : StreamingSiteService
     /// <inheritdoc />
     protected override Regex SearchFilterPattern => UnusedPattern;
 
-    /// <inheritdoc />
-    protected override Regex BrowseItemPattern => UnusedPattern;
-
     // ── Domain resolution ────────────────────────────────────────────
 
     /// <summary>
@@ -258,7 +255,6 @@ public class MegaKinoService : StreamingSiteService
             {
                 new() { Url = seriesUrl, Number = isSerial ? 1 : 0 },
             },
-            HasMovies = false,
         };
     }
 

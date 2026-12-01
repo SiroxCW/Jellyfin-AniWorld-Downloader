@@ -533,8 +533,8 @@ export default function (view, params) {
                 series.Seasons.forEach(function (season) {
                     html += '<option value="' + encodeURIComponent(season.Url) + '">Season ' + esc(String(season.Number)) + '</option>';
                 });
-                if (series.HasMovies) {
-                    html += '<option value="' + encodeURIComponent(seriesUrl + '/filme') + '">\uD83C\uDFAC Movies</option>';
+                if (series.MoviesUrl) {
+                    html += '<option value="' + encodeURIComponent(series.MoviesUrl) + '">\uD83C\uDFAC Movies</option>';
                 }
                 html += '</select>';
                 html += '</div>';

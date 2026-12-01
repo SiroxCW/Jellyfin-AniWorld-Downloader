@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -11,42 +12,39 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.AniWorld.Services;
 
 /// <summary>
-/// Abstract base class for streaming site services (aniworld.to / s.to).
-/// Both sites share the same template engine but differ in URL paths, content type, and languages.
+/// Abstract base class for streaming site services.
+/// The default implementations target the platform shared by aniworld.to and s.to: both sites run
+/// the same backend (search API, provider buttons with /r?t= redirect links, browse sections) and
+/// differ in URL paths, languages and the markup of series and episode pages. Services for other
+/// sites override every public member.
 /// </summary>
 public abstract class StreamingSiteService
 {
-    private static readonly Regex TitlePattern = new(
-        @"<h1[^>]*><span>(?<title>[^<]+)</span>",
+    /// <summary>Heading of the most-watched section on the popular page.</summary>
+    private const string PopularSectionHeading = "Meistgesehen";
+
+    /// <summary>The language keys the plugin knows: 1 = German Dub, 2 = English, 3 = German Sub.</summary>
+    private static readonly IReadOnlySet<string> DefaultLanguageKeys = new HashSet<string> { "1", "2", "3" };
+
+    // <button ... data-play-url="/r?t=..." data-provider-name="VOE" data-language-id="1" ...>
+    private static readonly Regex ProviderButtonPattern = new(
+        @"<button\b[^>]*\bdata-play-url=""[^""]*""[^>]*>",
         RegexOptions.Compiled);
 
+    private static readonly Regex DataAttributePattern = new(
+        @"\b(?<name>data-[a-z\-]+)=""(?<value>[^""]*)""",
+        RegexOptions.Compiled);
+
+    // First desktop-size channel image: the series poster on aniworld and s.to series pages.
     private static readonly Regex CoverImagePattern = new(
-        @"<div[^>]*class=""seriesCoverBox""[^>]*>.*?data-src=""(?<src>[^""]+)""",
-        RegexOptions.Singleline | RegexOptions.Compiled);
-
-    private static readonly Regex DescriptionPattern = new(
-        @"<p[^>]*class=""seri_des""[^>]*data-full-description=""(?<desc>[^""]+)""",
+        @"<img[^>]+\b(?:data-)?src=""(?<src>(?:https?://[^/""]+)?/media/images/channel/desktop/[^""]+)""",
         RegexOptions.Compiled);
 
-    private static readonly Regex GermanTitlePattern = new(
-        @"<span[^>]*class=""episodeGermanTitle""[^>]*>(?<title>[^<]*)",
-        RegexOptions.Compiled);
+    private static readonly Regex SeasonNumberPattern = new(@"staffel-(\d+)", RegexOptions.Compiled);
 
-    private static readonly Regex EnglishTitlePattern = new(
-        @"<small[^>]*class=""episodeEnglishTitle""[^>]*>(?<title>[^<]*)",
-        RegexOptions.Compiled);
+    private static readonly Regex EpisodeNumberPattern = new(@"episode-(\d+)", RegexOptions.Compiled);
 
-    private static readonly Regex GenrePattern = new(
-        @"<a[^>]*href=""/genre/[^""]+""[^>]*class=""genreButton[^""]*""[^>]*>(?<genre>[^<]+)</a>",
-        RegexOptions.Compiled);
-
-    private static readonly Regex MovieListPattern = new(
-        @"<a[^>]*href=""(/(?:anime/stream|serie)/[^""]+/filme/film-\d+)""[^>]*>",
-        RegexOptions.Compiled);
-
-    private static readonly Regex MovieSectionLinkPattern = new(
-        @"href=""/(?:anime/stream|serie)/[^""]+/filme(?:[""?#/]|$)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex NextHeadingPattern = new(@"<h[23][\s>]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private readonly HttpClient _httpClient;
 
@@ -79,14 +77,20 @@ public abstract class StreamingSiteService
     /// <summary>Gets the search URL.</summary>
     protected abstract string SearchUrl { get; }
 
-    /// <summary>Gets the series path prefix (e.g. "/anime/stream/" or "/serie/").</summary>
+    /// <summary>Gets the series path prefix (e.g. "/anime/" or "/serie/").</summary>
     protected abstract string SeriesPathPrefix { get; }
 
     /// <summary>Gets the popular page path (e.g. "/beliebte-animes").</summary>
     protected abstract string PopularPath { get; }
 
-    /// <summary>Gets the heading text for new releases section (e.g. "Neue Animes").</summary>
+    /// <summary>Gets the heading text of the new releases section (e.g. "Neu auf AniWorld").</summary>
     protected abstract string NewSectionHeading { get; }
+
+    /// <summary>Gets the path of the page holding the new releases section.</summary>
+    protected virtual string NewReleasesPath => "/";
+
+    /// <summary>Gets the language keys (data-language-id values) offered for this site.</summary>
+    protected virtual IReadOnlySet<string> LanguageKeys => DefaultLanguageKeys;
 
     /// <summary>Gets the user agent string.</summary>
     protected virtual string UserAgent => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -102,43 +106,26 @@ public abstract class StreamingSiteService
     /// <summary>Gets the search result URL filter pattern.</summary>
     protected abstract Regex SearchFilterPattern { get; }
 
-    /// <summary>Gets the browse item pattern for this site.</summary>
-    protected abstract Regex BrowseItemPattern { get; }
-
     // ── Public API ──────────────────────────────────────────────
 
     /// <summary>
     /// Searches for series on the site.
+    /// GET {SearchUrl}?term=keyword answers {"shows": [{"name": "...", "url": "/anime/..."}], ...}.
     /// </summary>
     public virtual async Task<List<SearchResult>> SearchAsync(string keyword, CancellationToken cancellationToken = default)
     {
-        var content = new FormUrlEncodedContent(new[]
-        {
-            new KeyValuePair<string, string>("keyword", keyword)
-        });
-
-        var response = await _httpClient.PostAsync(SearchUrl, content, cancellationToken).ConfigureAwait(false);
+        var url = $"{SearchUrl}?term={Uri.EscapeDataString(keyword)}";
+        var response = await _httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
-        // The site answers an empty body (HTTP 200, 0 bytes) for terms with no
-        // match; a non-JSON body means the search page changed. Both are
-        // reported as "no results" instead of an error, so the UI shows
-        // "No results found." rather than "Search failed: Unknown error".
-        if (string.IsNullOrWhiteSpace(json) || !json.TrimStart().StartsWith("["))
-        {
-            Logger.LogDebug("{Source} search for {Keyword} returned no usable JSON", SourceName, keyword);
-            return new List<SearchResult>();
-        }
-
-        List<SearchResultRaw>? results;
+        // A non-JSON body means the search API changed. Report it as "no results" instead of
+        // an error, so the UI shows "No results found." rather than "Search failed".
+        JsonDocument doc;
         try
         {
-            results = JsonSerializer.Deserialize<List<SearchResultRaw>>(json, new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true
-            });
+            doc = JsonDocument.Parse(json);
         }
         catch (JsonException ex)
         {
@@ -146,77 +133,43 @@ public abstract class StreamingSiteService
             return new List<SearchResult>();
         }
 
-        if (results == null)
+        using (doc)
         {
-            return new List<SearchResult>();
-        }
-
-        return results
-            .Where(r => !string.IsNullOrEmpty(r.Link) && SearchFilterPattern.IsMatch(r.Link))
-            .Select(r => new SearchResult
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("shows", out var shows)
+                || shows.ValueKind != JsonValueKind.Array)
             {
-                Title = StripHtml(r.Title ?? string.Empty),
-                Url = $"{BaseUrl}{r.Link}",
-                Description = StripHtml(r.Description ?? string.Empty),
-                Source = SourceName,
-            })
-            .ToList();
+                return new List<SearchResult>();
+            }
+
+            var results = new List<SearchResult>();
+            foreach (var show in shows.EnumerateArray())
+            {
+                var name = show.TryGetProperty("name", out var n) ? n.GetString() ?? string.Empty : string.Empty;
+                var link = NormalizeSeriesLink(show.TryGetProperty("url", out var u) ? u.GetString() ?? string.Empty : string.Empty);
+
+                if (!SearchFilterPattern.IsMatch(link))
+                {
+                    continue;
+                }
+
+                results.Add(new SearchResult
+                {
+                    Title = StripHtml(name),
+                    Url = $"{BaseUrl}{link}",
+                    Description = string.Empty,
+                    Source = SourceName,
+                });
+            }
+
+            return results;
+        }
     }
 
     /// <summary>
     /// Gets detailed information about a series.
     /// </summary>
-    public virtual async Task<SeriesInfo> GetSeriesInfoAsync(string seriesUrl, CancellationToken cancellationToken = default)
-    {
-        var html = await FetchPageAsync(seriesUrl, cancellationToken).ConfigureAwait(false);
-
-        var titleMatch = TitlePattern.Match(html);
-        var coverMatch = CoverImagePattern.Match(html);
-        var descMatch = DescriptionPattern.Match(html);
-
-        var genres = GenrePattern.Matches(html)
-            .Select(m => DecodeHtml(m.Groups["genre"].Value.Trim()))
-            .Distinct()
-            .ToList();
-
-        // Extract seasons
-        var seasons = SeasonLinkPattern.Matches(html)
-            .Select(m => m.Groups[1].Value)
-            .Distinct()
-            .Select(path =>
-            {
-                var numMatch = Regex.Match(path, @"staffel-(\d+)");
-                return new SeasonRef
-                {
-                    Url = $"{BaseUrl}{path}",
-                    Number = numMatch.Success ? int.Parse(numMatch.Groups[1].Value) : 0,
-                };
-            })
-            .OrderBy(s => s.Number)
-            .ToList();
-
-        // Check for movies. Some pages only expose the /filme section link on the series page
-        // and render concrete /filme/film-* entries on the movie subpage.
-        var hasMovies = html.Contains("/filme/film-", StringComparison.OrdinalIgnoreCase)
-            || MovieSectionLinkPattern.IsMatch(html);
-
-        var coverUrl = coverMatch.Success ? coverMatch.Groups["src"].Value : string.Empty;
-        if (!string.IsNullOrEmpty(coverUrl) && !coverUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-        {
-            coverUrl = $"{BaseUrl}{coverUrl}";
-        }
-
-        return new SeriesInfo
-        {
-            Title = titleMatch.Success ? DecodeHtml(titleMatch.Groups["title"].Value.Trim()) : "Unknown",
-            Url = seriesUrl,
-            CoverImageUrl = coverUrl,
-            Description = descMatch.Success ? DecodeHtml(descMatch.Groups["desc"].Value.Trim()) : string.Empty,
-            Genres = genres,
-            Seasons = seasons,
-            HasMovies = hasMovies,
-        };
-    }
+    public abstract Task<SeriesInfo> GetSeriesInfoAsync(string seriesUrl, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Gets episodes for a given season.
@@ -224,115 +177,42 @@ public abstract class StreamingSiteService
     public virtual async Task<List<EpisodeRef>> GetEpisodesAsync(string seasonUrl, CancellationToken cancellationToken = default)
     {
         var html = await FetchPageAsync(seasonUrl, cancellationToken).ConfigureAwait(false);
+        var isMovies = IsMovieSection(seasonUrl);
 
-        var isMovies = seasonUrl.Contains("/filme", StringComparison.OrdinalIgnoreCase);
-        var pattern = isMovies ? MovieListPattern : EpisodeListPattern;
-
-        var episodes = pattern.Matches(html)
+        return EpisodeListPattern.Matches(html)
             .Select(m => m.Groups[1].Value)
             .Distinct()
-            .Select(path =>
+            .Select(path => new EpisodeRef
             {
-                var numMatch = Regex.Match(path, @"(?:episode|film)-(\d+)");
-                return new EpisodeRef
-                {
-                    Url = $"{BaseUrl}{path}",
-                    Number = numMatch.Success ? int.Parse(numMatch.Groups[1].Value) : 0,
-                    IsMovie = isMovies,
-                };
+                Url = $"{BaseUrl}{path}",
+                Number = ParseNumber(EpisodeNumberPattern, path),
+                IsMovie = isMovies,
             })
             .OrderBy(e => e.Number)
             .ToList();
-
-        return episodes;
     }
 
     /// <summary>
     /// Gets provider links for an episode.
     /// </summary>
-    public virtual async Task<EpisodeDetails> GetEpisodeDetailsAsync(string episodeUrl, CancellationToken cancellationToken = default)
-    {
-        var html = await FetchPageAsync(episodeUrl, cancellationToken).ConfigureAwait(false);
-
-        var germanTitle = GermanTitlePattern.Match(html);
-        var englishTitle = EnglishTitlePattern.Match(html);
-
-        var providers = new Dictionary<string, Dictionary<string, string>>();
-
-        var liPattern = new Regex(
-            @"<li[^>]*data-lang-key=""(?<langKey>\d+)""[^>]*data-link-target=""(?<redirect>[^""]+)""[^>]*>.*?<h4>(?<provider>[^<]+)</h4>",
-            RegexOptions.Singleline);
-
-        foreach (Match match in liPattern.Matches(html))
-        {
-            var langKey = match.Groups["langKey"].Value;
-            var redirect = match.Groups["redirect"].Value;
-            var provider = match.Groups["provider"].Value.Trim();
-
-            if (!providers.ContainsKey(langKey))
-            {
-                providers[langKey] = new Dictionary<string, string>();
-            }
-
-            var redirectUrl = redirect.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-                ? redirect
-                : $"{BaseUrl}{redirect}";
-
-            providers[langKey][provider] = redirectUrl;
-        }
-
-        return new EpisodeDetails
-        {
-            Url = episodeUrl,
-            TitleDe = germanTitle.Success ? DecodeHtml(germanTitle.Groups["title"].Value.Trim()) : null,
-            TitleEn = englishTitle.Success ? DecodeHtml(englishTitle.Groups["title"].Value.Trim()) : null,
-            ProvidersByLanguage = providers,
-        };
-    }
+    public abstract Task<EpisodeDetails> GetEpisodeDetailsAsync(string episodeUrl, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Gets the popular series list.
+    /// Gets the popular series list (most-watched section of the popular page).
     /// </summary>
     public virtual async Task<List<BrowseItem>> GetPopularAsync(CancellationToken cancellationToken = default)
     {
         var html = await FetchPageAsync($"{BaseUrl}{PopularPath}", cancellationToken).ConfigureAwait(false);
-        return ParseBrowseItems(html);
+        return ParseBrowseSection(html, PopularSectionHeading);
     }
 
     /// <summary>
-    /// Gets newly added series from the homepage.
+    /// Gets newly added series.
     /// </summary>
     public virtual async Task<List<BrowseItem>> GetNewReleasesAsync(CancellationToken cancellationToken = default)
     {
-        var html = await FetchPageAsync(BaseUrl, cancellationToken).ConfigureAwait(false);
-
-        var heading = $"<h2>{NewSectionHeading}</h2>";
-        var newSectionIdx = html.IndexOf(heading, StringComparison.OrdinalIgnoreCase);
-        if (newSectionIdx < 0)
-        {
-            // Fallback: try without h2 tags
-            newSectionIdx = html.IndexOf($"{NewSectionHeading}</h2>", StringComparison.OrdinalIgnoreCase);
-        }
-
-        if (newSectionIdx < 0)
-        {
-            Logger.LogWarning("Could not find '{Heading}' heading on homepage", NewSectionHeading);
-            return new List<BrowseItem>();
-        }
-
-        var sectionHtml = html[newSectionIdx..];
-        var nextSection = sectionHtml.IndexOf("<div class=\"homeContentPromotionBox", 10, StringComparison.OrdinalIgnoreCase);
-        if (nextSection < 0)
-        {
-            nextSection = sectionHtml.IndexOf("<footer", StringComparison.OrdinalIgnoreCase);
-        }
-
-        if (nextSection > 0)
-        {
-            sectionHtml = sectionHtml[..nextSection];
-        }
-
-        return ParseBrowseItems(sectionHtml);
+        var html = await FetchPageAsync($"{BaseUrl}{NewReleasesPath}", cancellationToken).ConfigureAwait(false);
+        return ParseBrowseSection(html, NewSectionHeading);
     }
 
     /// <summary>
@@ -348,41 +228,79 @@ public abstract class StreamingSiteService
     // ── Protected helpers ───────────────────────────────────────
 
     /// <summary>
-    /// Parses browse items (popular/new) from HTML.
+    /// Returns true when the season URL is the site's film section, whose entries are movies.
     /// </summary>
-    protected List<BrowseItem> ParseBrowseItems(string html)
+    protected virtual bool IsMovieSection(string seasonUrl) => false;
+
+    /// <summary>
+    /// Rewrites a URL from an older site layout (e.g. stored in the download history) to the
+    /// current one before it is fetched.
+    /// </summary>
+    protected virtual string MapLegacyUrl(string url) => url;
+
+    /// <summary>
+    /// Parses the season links of a series page, ordered by season number.
+    /// </summary>
+    protected List<SeasonRef> ParseSeasons(string html)
     {
-        var items = new List<BrowseItem>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return SeasonLinkPattern.Matches(html)
+            .Select(m => m.Groups[1].Value)
+            .Distinct()
+            .Select(path => new SeasonRef
+            {
+                Url = $"{BaseUrl}{path}",
+                Number = ParseNumber(SeasonNumberPattern, path),
+            })
+            .OrderBy(s => s.Number)
+            .ToList();
+    }
 
-        foreach (Match match in BrowseItemPattern.Matches(html))
+    /// <summary>
+    /// Parses the series poster URL of a series page.
+    /// </summary>
+    protected string ParseCoverUrl(string html)
+    {
+        var match = CoverImagePattern.Match(html);
+        return match.Success ? ToAbsoluteUrl(match.Groups["src"].Value) : string.Empty;
+    }
+
+    /// <summary>
+    /// Parses the provider buttons of an episode page, grouped by language key.
+    /// Each button carries data-play-url, data-provider-name and data-language-id.
+    /// </summary>
+    protected Dictionary<string, Dictionary<string, string>> ParseProviders(string html)
+    {
+        var providers = new Dictionary<string, Dictionary<string, string>>();
+
+        foreach (Match button in ProviderButtonPattern.Matches(html))
         {
-            var url = $"{BaseUrl}{match.Groups["url"].Value}";
+            var attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match attribute in DataAttributePattern.Matches(button.Value))
+            {
+                attributes.TryAdd(attribute.Groups["name"].Value, WebUtility.HtmlDecode(attribute.Groups["value"].Value));
+            }
 
-            if (!seen.Add(url))
+            // Placeholder entries ("Anbieter" / "Provider") are not embeddable; their links answer 410 Gone.
+            if (attributes.GetValueOrDefault("data-auto-embed") == "0"
+                || !attributes.TryGetValue("data-play-url", out var playUrl)
+                || !attributes.TryGetValue("data-provider-name", out var provider)
+                || !attributes.TryGetValue("data-language-id", out var langKey)
+                || !LanguageKeys.Contains(langKey))
             {
                 continue;
             }
 
-            var coverPath = match.Groups["cover"].Value;
-            var coverUrl = coverPath.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-                ? coverPath
-                : $"{BaseUrl}{coverPath}";
-
-            var rawTitle = match.Groups["name"].Value.Trim();
-            var cleanTitle = Regex.Replace(rawTitle, "<[^>]+>", string.Empty).Trim();
-
-            items.Add(new BrowseItem
+            if (!providers.TryGetValue(langKey, out var languageProviders))
             {
-                Title = DecodeHtml(cleanTitle),
-                Url = url,
-                CoverImageUrl = coverUrl,
-                Genre = match.Groups["genre"].Success ? DecodeHtml(match.Groups["genre"].Value.Trim()) : string.Empty,
-                Source = SourceName,
-            });
+                languageProviders = new Dictionary<string, string>();
+                providers[langKey] = languageProviders;
+            }
+
+            // Pages repeat some buttons (desktop and mobile layout); the first one wins.
+            languageProviders.TryAdd(provider.Trim(), ToAbsoluteUrl(playUrl));
         }
 
-        return items;
+        return providers;
     }
 
     /// <summary>
@@ -390,10 +308,35 @@ public abstract class StreamingSiteService
     /// </summary>
     protected async Task<string> FetchPageAsync(string url, CancellationToken cancellationToken)
     {
+        url = MapLegacyUrl(url);
         Logger.LogDebug("Fetching page: {Url}", url);
         var response = await _httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Makes a site-relative path absolute.
+    /// </summary>
+    protected string ToAbsoluteUrl(string pathOrUrl)
+    {
+        return pathOrUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+            ? pathOrUrl
+            : $"{BaseUrl}{pathOrUrl}";
+    }
+
+    /// <summary>
+    /// Returns the tag-stripped, decoded text of a regex group, or null when it did not match or is empty.
+    /// </summary>
+    protected static string? MatchedText(Match match, string groupName)
+    {
+        if (!match.Success)
+        {
+            return null;
+        }
+
+        var text = StripHtml(match.Groups[groupName].Value);
+        return string.IsNullOrWhiteSpace(text) ? null : text;
     }
 
     /// <summary>
@@ -418,7 +361,7 @@ public abstract class StreamingSiteService
         var decoded = input;
         for (int i = 0; i < 5; i++)
         {
-            var next = System.Net.WebUtility.HtmlDecode(decoded);
+            var next = WebUtility.HtmlDecode(decoded);
             if (next == decoded)
             {
                 break;
@@ -428,6 +371,106 @@ public abstract class StreamingSiteService
         }
 
         return decoded;
+    }
+
+    // ── Private helpers ─────────────────────────────────────────
+
+    private static int ParseNumber(Regex pattern, string path)
+    {
+        var match = pattern.Match(path);
+        return match.Success ? int.Parse(match.Groups[1].Value) : 0;
+    }
+
+    /// <summary>
+    /// Reduces a series link to "{SeriesPathPrefix}{slug}". Accepts deeper links
+    /// ("/serie/{slug}/staffel-1") and the older "{SeriesPathPrefix}stream/{slug}" form.
+    /// </summary>
+    private string NormalizeSeriesLink(string link)
+    {
+        if (!link.StartsWith(SeriesPathPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return link;
+        }
+
+        var segments = link[SeriesPathPrefix.Length..].Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var slug = segments.Length > 1 && segments[0].Equals("stream", StringComparison.OrdinalIgnoreCase)
+            ? segments[1]
+            : segments.FirstOrDefault();
+
+        return string.IsNullOrEmpty(slug) ? link : $"{SeriesPathPrefix}{slug}";
+    }
+
+    /// <summary>
+    /// Parses the series cards of the page section under the h2 heading containing
+    /// <paramref name="heading"/>, up to the next h2 or h3 (the popular page continues
+    /// with per-genre lists under h3 headings).
+    /// </summary>
+    private List<BrowseItem> ParseBrowseSection(string html, string heading)
+    {
+        var headingMatch = Regex.Match(html, @"<h2[^>]*>[^<]*" + Regex.Escape(heading), RegexOptions.IgnoreCase);
+        if (!headingMatch.Success)
+        {
+            Logger.LogWarning("Could not find '{Heading}' section on {Source}", heading, SourceName);
+            return new List<BrowseItem>();
+        }
+
+        var start = headingMatch.Index + headingMatch.Length;
+        var end = NextHeadingPattern.Match(html, start);
+        var sectionHtml = end.Success ? html[start..end.Index] : html[start..];
+
+        var cardPattern = new Regex(
+            @"<a\s[^>]*href=""(?:https?://[^/""]+)?(?<path>" + Regex.Escape(SeriesPathPrefix) + @"[^""]+)""[^>]*>(?<inner>.*?)</a>",
+            RegexOptions.Singleline);
+
+        var items = new List<BrowseItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (Match card in cardPattern.Matches(sectionHtml))
+        {
+            var link = NormalizeSeriesLink(card.Groups["path"].Value);
+            if (!SearchFilterPattern.IsMatch(link) || seen.Contains(link))
+            {
+                continue;
+            }
+
+            var inner = card.Groups["inner"].Value;
+
+            // Title: poster alt text, else a title attribute (aniworld homepage cards leave alt empty)
+            var titleMatch = Regex.Match(inner, @"<img[^>]+\balt=""(?<text>[^""]+)""");
+            if (!titleMatch.Success)
+            {
+                titleMatch = Regex.Match(inner, @"\btitle=""(?<text>[^""]+)""");
+            }
+
+            // Poster: lazy-loaded data-src, else src (skipping inline placeholder images)
+            var posterMatch = Regex.Match(inner, @"<img[^>]+\bdata-src=""(?<src>/[^""]+)""");
+            if (!posterMatch.Success)
+            {
+                posterMatch = Regex.Match(inner, @"<img[^>]+\bsrc=""(?<src>(?:https?://|/)[^""]+)""");
+            }
+
+            var genreMatch = Regex.Match(inner, @"class=""v2-poster__sub""[^>]*>(?<text>[^<]+)<");
+
+            var title = titleMatch.Success ? DecodeHtml(titleMatch.Groups["text"].Value.Trim()) : string.Empty;
+            var posterUrl = posterMatch.Success ? ToAbsoluteUrl(posterMatch.Groups["src"].Value.Trim()) : string.Empty;
+
+            if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(posterUrl))
+            {
+                continue;
+            }
+
+            seen.Add(link);
+            items.Add(new BrowseItem
+            {
+                Title = title,
+                Url = $"{BaseUrl}{link}",
+                CoverImageUrl = posterUrl,
+                Genre = genreMatch.Success ? DecodeHtml(genreMatch.Groups["text"].Value.Trim()) : string.Empty,
+                Source = SourceName,
+            });
+        }
+
+        return items;
     }
 }
 
@@ -489,8 +532,11 @@ public class SeriesInfo
     /// <summary>Gets or sets the seasons.</summary>
     public List<SeasonRef> Seasons { get; set; } = new();
 
-    /// <summary>Gets or sets whether the series has movies.</summary>
-    public bool HasMovies { get; set; }
+    /// <summary>Gets or sets the URL of the series' film section, or null when it has none.</summary>
+    public string? MoviesUrl { get; set; }
+
+    /// <summary>Gets a value indicating whether the series has a film section.</summary>
+    public bool HasMovies => !string.IsNullOrEmpty(MoviesUrl);
 }
 
 /// <summary>
