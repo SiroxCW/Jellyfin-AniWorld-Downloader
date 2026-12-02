@@ -41,6 +41,7 @@ public class DownloadService
         new UnboundedChannelOptions { SingleReader = false });
     private readonly Channel<DownloadTask> _priorityQueue = Channel.CreateUnbounded<DownloadTask>(
         new UnboundedChannelOptions { SingleReader = false });
+    private readonly CaptchaGateTracker _captchaGates = new();
     private readonly object _queueLock = new();
     private long _sequenceCounter;
     private long _prioritySequenceCounter = long.MinValue;
@@ -510,6 +511,16 @@ public class DownloadService
 
                 continue;
             }
+            catch (CaptchaGateException ex)
+            {
+                // The download already waited for the gate to lift; retrying would only wait again.
+                task.Status = DownloadStatus.Failed;
+                task.Error = ex.Message;
+                _historyService.UpdateDownload(task);
+                _logger.LogWarning("Download of {Url} with {Provider} stopped: {Reason}",
+                    task.EpisodeUrl, task.Provider, ex.Message);
+                return false;
+            }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Download attempt {Attempt}/{MaxRetries} failed for {Url} with {Provider}",
@@ -535,71 +546,11 @@ public class DownloadService
     {
         token.ThrowIfCancellationRequested();
 
-        task.Status = DownloadStatus.Resolving;
-        _historyService.UpdateDownload(task);
-
         // Route to the correct service based on source
         var service = GetService(task.Source);
 
-        // 1. Get episode details
-        var details = await service.GetEpisodeDetailsAsync(task.EpisodeUrl, token).ConfigureAwait(false);
-        task.EpisodeTitle = details.TitleEn ?? details.TitleDe ?? "Unknown";
-
-        // 2. Rename output path to include episode title if available
-        var newPath = PathHelper.InsertEpisodeTitleInPath(task.OutputPath, task.EpisodeTitle);
-        if (newPath != task.OutputPath)
-        {
-            task.OutputPath = newPath;
-            _logger.LogDebug("Updated output path with episode title: {Path}", newPath);
-        }
-
-        ApplyFilmTitleToOutputPath(task);
-
-        if (!details.ProvidersByLanguage.TryGetValue(task.Language, out var providers) ||
-            !providers.TryGetValue(task.Provider, out var redirectUrl))
-        {
-            var fallbackResult = TryFindFallbackProvider(details, task.Language, task.Provider);
-            if (fallbackResult == null)
-            {
-                throw new InvalidOperationException(
-                    $"Provider {task.Provider} not available for language key {task.Language}, and no fallback found");
-            }
-
-            redirectUrl = fallbackResult.Value.url;
-            task.Provider = fallbackResult.Value.provider;
-            _logger.LogInformation("Falling back to provider {Provider} for {Url}", task.Provider, task.EpisodeUrl);
-
-            // If we fell back to a different language, relocate the output to that language's
-            // folder, update the recorded language, and surface a notice to the user.
-            var matchedLang = fallbackResult.Value.language;
-            if (!matchedLang.Equals(task.Language, StringComparison.OrdinalIgnoreCase))
-            {
-                var config = Plugin.Instance?.Configuration;
-                var isMovie = PathHelper.IsMovieUrl(task.EpisodeUrl);
-                var oldBase = config?.GetDownloadPath(task.Source, task.Language, isMovie) ?? string.Empty;
-                var newBase = config?.GetDownloadPath(task.Source, matchedLang, isMovie) ?? string.Empty;
-
-                if (!string.IsNullOrEmpty(newBase) && !string.IsNullOrEmpty(oldBase))
-                {
-                    var relative = Path.GetRelativePath(oldBase, task.OutputPath);
-                    task.OutputPath = Path.Combine(newBase, relative);
-                }
-
-                var oldLang = task.Language;
-                task.Language = matchedLang;
-                task.LanguageFallbackNote =
-                    $"Fell back to {LanguageDisplayName(matchedLang, task.Source)} " +
-                    $"({LanguageDisplayName(oldLang, task.Source)} unavailable)";
-                _logger.LogInformation(
-                    "Language fallback for {Url}: {Old} unavailable, downloading {New} instead",
-                    task.EpisodeUrl, oldLang, matchedLang);
-                _historyService.UpdateDownload(task);
-            }
-        }
-
-        // 3. Resolve redirect to provider embed URL
-        var embedUrl = await service.ResolveRedirectAsync(redirectUrl, token).ConfigureAwait(false);
-        _logger.LogInformation("Resolved to embed URL: {EmbedUrl}", embedUrl);
+        // 1.-3. Episode page, provider and language, hoster embed URL
+        var embedUrl = await ResolveEmbedUrlAsync(task, service, token).ConfigureAwait(false);
 
         // 4. Extract direct stream URL
         var extractor = _extractors.FirstOrDefault(e =>
@@ -646,6 +597,129 @@ public class DownloadService
         await DownloadWithFfmpegAsync(task, token).ConfigureAwait(false);
 
         VerifyDownloadedFile(task, token);
+    }
+
+    /// <summary>
+    /// Fetches the episode page, settles provider and language, and resolves the provider link to
+    /// the hoster's embed URL. While the site shows its captcha gate this waits (see
+    /// <see cref="CaptchaGateTracker"/>) and then fetches the page again, as its links expire.
+    /// </summary>
+    private async Task<string> ResolveEmbedUrlAsync(DownloadTask task, StreamingSiteService service, CancellationToken token)
+    {
+        while (true)
+        {
+            // Retries reuse the embed URL resolved earlier, so they need no provider link.
+            if (!task.ResolvedEmbedUrls.ContainsKey(EmbedUrlKey(task))
+                && await _captchaGates.WaitAsync(task.Source, message => ShowCaptchaWait(task, message), token).ConfigureAwait(false))
+            {
+                task.Error = null;
+            }
+
+            task.Status = DownloadStatus.Resolving;
+            _historyService.UpdateDownload(task);
+
+            // 1. Get episode details
+            var details = await service.GetEpisodeDetailsAsync(task.EpisodeUrl, token).ConfigureAwait(false);
+            task.EpisodeTitle = details.TitleEn ?? details.TitleDe ?? "Unknown";
+
+            // 2. Rename output path to include episode title if available
+            var newPath = PathHelper.InsertEpisodeTitleInPath(task.OutputPath, task.EpisodeTitle);
+            if (newPath != task.OutputPath)
+            {
+                task.OutputPath = newPath;
+                _logger.LogDebug("Updated output path with episode title: {Path}", newPath);
+            }
+
+            ApplyFilmTitleToOutputPath(task);
+
+            if (!details.ProvidersByLanguage.TryGetValue(task.Language, out var providers) ||
+                !providers.TryGetValue(task.Provider, out var redirectUrl))
+            {
+                var fallbackResult = TryFindFallbackProvider(details, task.Language, task.Provider);
+                if (fallbackResult == null)
+                {
+                    throw new InvalidOperationException(
+                        $"Provider {task.Provider} not available for language key {task.Language}, and no fallback found");
+                }
+
+                redirectUrl = fallbackResult.Value.url;
+                task.Provider = fallbackResult.Value.provider;
+                _logger.LogInformation("Falling back to provider {Provider} for {Url}", task.Provider, task.EpisodeUrl);
+
+                // If we fell back to a different language, relocate the output to that language's
+                // folder, update the recorded language, and surface a notice to the user.
+                var matchedLang = fallbackResult.Value.language;
+                if (!matchedLang.Equals(task.Language, StringComparison.OrdinalIgnoreCase))
+                {
+                    var config = Plugin.Instance?.Configuration;
+                    var isMovie = PathHelper.IsMovieUrl(task.EpisodeUrl);
+                    var oldBase = config?.GetDownloadPath(task.Source, task.Language, isMovie) ?? string.Empty;
+                    var newBase = config?.GetDownloadPath(task.Source, matchedLang, isMovie) ?? string.Empty;
+
+                    if (!string.IsNullOrEmpty(newBase) && !string.IsNullOrEmpty(oldBase))
+                    {
+                        var relative = Path.GetRelativePath(oldBase, task.OutputPath);
+                        task.OutputPath = Path.Combine(newBase, relative);
+                    }
+
+                    var oldLang = task.Language;
+                    task.Language = matchedLang;
+                    task.LanguageFallbackNote =
+                        $"Fell back to {LanguageDisplayName(matchedLang, task.Source)} " +
+                        $"({LanguageDisplayName(oldLang, task.Source)} unavailable)";
+                    _logger.LogInformation(
+                        "Language fallback for {Url}: {Old} unavailable, downloading {New} instead",
+                        task.EpisodeUrl, oldLang, matchedLang);
+                    _historyService.UpdateDownload(task);
+                }
+            }
+
+            // 3. Resolve the provider link to the hoster's embed URL. Retries reuse it: the embed
+            //    URL does not change between attempts, and sites rate-limit their provider links.
+            if (task.ResolvedEmbedUrls.TryGetValue(EmbedUrlKey(task), out var embedUrl))
+            {
+                return embedUrl;
+            }
+
+            try
+            {
+                embedUrl = await service.ResolveRedirectAsync(redirectUrl, token).ConfigureAwait(false);
+            }
+            catch (CaptchaGateException ex)
+            {
+                _captchaGates.Record(task.Source, ex.Message);
+                _logger.LogWarning(
+                    "{Source} answered with its captcha gate; downloads from it wait and re-check every {Minutes} minutes",
+                    task.Source,
+                    _captchaGates.RecheckInterval.TotalMinutes);
+                continue;
+            }
+
+            if (_captchaGates.Clear(task.Source))
+            {
+                _logger.LogInformation("{Source} captcha gate lifted", task.Source);
+            }
+
+            task.ResolvedEmbedUrls[EmbedUrlKey(task)] = embedUrl;
+            _logger.LogInformation("Resolved to embed URL: {EmbedUrl}", embedUrl);
+            return embedUrl;
+        }
+    }
+
+    /// <summary>
+    /// Keys a task's resolved embed URLs; an embed URL belongs to a language and provider.
+    /// </summary>
+    private static string EmbedUrlKey(DownloadTask task) => $"{task.Language}/{task.Provider}";
+
+    /// <summary>
+    /// Shows that a download waits for the site's captcha gate to lift.
+    /// </summary>
+    private void ShowCaptchaWait(DownloadTask task, string message)
+    {
+        task.Status = DownloadStatus.Retrying;
+        task.Error = $"{message} Waiting for it to lift "
+            + $"(checking every {_captchaGates.RecheckInterval.TotalMinutes:0} minutes)...";
+        _historyService.UpdateDownload(task);
     }
 
     /// <summary>
@@ -1143,6 +1217,10 @@ public class DownloadTask
     /// <summary>Gets or sets the cancellation token source.</summary>
     [JsonIgnore]
     public CancellationTokenSource? CancellationSource { get; set; }
+
+    /// <summary>Gets the hoster embed URLs resolved for this task, keyed by language and provider.</summary>
+    [JsonIgnore]
+    public Dictionary<string, string> ResolvedEmbedUrls { get; } = new();
 }
 
 /// <summary>

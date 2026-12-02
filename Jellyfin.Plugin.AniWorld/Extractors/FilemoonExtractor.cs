@@ -156,7 +156,7 @@ public class FilemoonExtractor : IStreamExtractor
 
     /// <summary>
     /// Decrypts the AES-256-GCM encrypted playback data from the Byse API.
-    /// The key is formed by base64url-decoding and concatenating key_parts.
+    /// The key is built from the base64url-decoded key_parts (see <see cref="CandidateKeys"/>).
     /// </summary>
     private JsonDocument? DecryptPlaybackData(JsonElement playback)
     {
@@ -169,29 +169,54 @@ public class FilemoonExtractor : IStreamExtractor
                 return null;
             }
 
-            // Concatenate decoded key parts to form the 256-bit AES key
-            var keyBytes = new List<byte>();
+            var parts = new List<byte[]>();
             foreach (var part in keyPartsArr.EnumerateArray())
             {
                 var partStr = part.GetString();
                 if (string.IsNullOrEmpty(partStr)) return null;
-                keyBytes.AddRange(Base64UrlDecode(partStr));
+                parts.Add(Base64UrlDecode(partStr));
             }
 
-            var key = keyBytes.ToArray();
+            foreach (var key in CandidateKeys(playback, parts))
+            {
+                // Try primary payload first, then payload2
+                var result = TryDecryptPayload(playback, key, "iv", "payload")
+                    ?? TryDecryptPayload(playback, key, "iv2", "payload2");
+                if (result != null) return result;
+            }
 
-            // Try primary payload first, then payload2
-            var result = TryDecryptPayload(playback, key, "iv", "payload");
-            if (result != null) return result;
-
-            result = TryDecryptPayload(playback, key, "iv2", "payload2");
-            return result;
+            return null;
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Failed to decrypt playback data");
             return null;
         }
+    }
+
+    /// <summary>
+    /// Yields the possible AES keys for a playback payload. Older responses use all key_parts
+    /// concatenated. Newer ones hide the two real halves among decoys: the key is
+    /// key_parts[version - 1] followed by key_parts[count - version]. A wrong key fails
+    /// GCM authentication, so the candidates can simply be tried in turn.
+    /// </summary>
+    private static IEnumerable<byte[]> CandidateKeys(JsonElement playback, List<byte[]> parts)
+    {
+        var candidates = new List<byte[]> { parts.SelectMany(p => p).ToArray() };
+
+        // The API sends the version as a string ("12"); accept a number too.
+        if (playback.TryGetProperty("version", out var versionElem)
+            && int.TryParse(
+                versionElem.ValueKind == JsonValueKind.String ? versionElem.GetString() : versionElem.GetRawText(),
+                out var version)
+            && version >= 1
+            && version <= parts.Count
+            && version - 1 != parts.Count - version)
+        {
+            candidates.Add([.. parts[version - 1], .. parts[parts.Count - version]]);
+        }
+
+        return candidates.Where(key => key.Length is 16 or 24 or 32);
     }
 
     /// <summary>

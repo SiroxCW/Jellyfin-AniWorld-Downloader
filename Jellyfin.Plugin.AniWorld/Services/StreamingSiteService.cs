@@ -218,11 +218,29 @@ public abstract class StreamingSiteService
     /// <summary>
     /// Resolves a redirect URL to the actual provider embed URL.
     /// </summary>
+    /// <exception cref="CaptchaGateException">The site withholds the hoster link behind its captcha.</exception>
     public virtual async Task<string> ResolveRedirectAsync(string redirectUrl, CancellationToken cancellationToken = default)
     {
-        var request = new HttpRequestMessage(HttpMethod.Get, redirectUrl);
-        var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-        return response.RequestMessage?.RequestUri?.ToString() ?? redirectUrl;
+        using var request = new HttpRequestMessage(HttpMethod.Get, redirectUrl);
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        var resolved = response.RequestMessage?.RequestUri ?? new Uri(redirectUrl);
+
+        // An IP that requested many links recently gets a page handing the link to the site's
+        // Turnstile captcha instead of a redirect, so there is no hoster to extract from.
+        if (resolved.Host.Equals(new Uri(BaseUrl).Host, StringComparison.OrdinalIgnoreCase))
+        {
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (body.Contains("frameBridge", StringComparison.Ordinal))
+            {
+                throw new CaptchaGateException(
+                    $"{SourceName} asks this server's IP to solve a captcha before it reveals hoster links.");
+            }
+
+            throw new InvalidOperationException(
+                $"{SourceName} did not redirect to a hoster (HTTP {(int)response.StatusCode}).");
+        }
+
+        return resolved.ToString();
     }
 
     // ── Protected helpers ───────────────────────────────────────
