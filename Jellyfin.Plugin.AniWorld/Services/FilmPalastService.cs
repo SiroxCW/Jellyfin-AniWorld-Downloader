@@ -19,10 +19,11 @@ public class FilmPalastService : StreamingSiteService
 {
     /// <summary>
     /// Card on search / browse pages: an anchor to /stream/{slug} with a title
-    /// and a poster image.
+    /// and a poster image. The slug stops at the closing quote: result pages put
+    /// other attributes (class="rb") between href and title.
     /// </summary>
     private static readonly Regex CardPattern = new(
-        @"<a\b[^>]*href=([""])(?:https?:)?//(?:www\.)?filmpalast\.(?:to|de)/stream/(?<slug>[^/?#]+)\1[^>]*title=([""])(?<title>[^""]*)\2[^>]*>(?<card>.*?)</a>",
+        @"<a\b[^>]*href=([""])(?:https?:)?//(?:www\.)?filmpalast\.(?:to|de)/stream/(?<slug>[^/?#""'\s>]+)\1[^>]*title=([""])(?<title>[^""]*)\2[^>]*>(?<card>.*?)</a>",
         RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex CardImagePattern = new(
@@ -84,7 +85,7 @@ public class FilmPalastService : StreamingSiteService
     protected override string BaseUrl => "https://filmpalast.to";
 
     /// <inheritdoc />
-    protected override string SearchUrl => $"{BaseUrl}/";
+    protected override string SearchUrl => $"{BaseUrl}/search/title";
 
     /// <inheritdoc />
     protected override string SeriesPathPrefix => "/stream/";
@@ -107,11 +108,12 @@ public class FilmPalastService : StreamingSiteService
     // ── Search ───────────────────────────────────────────────────────
 
     /// <summary>
-    /// Searches filmpalast.to via GET /?s=keyword and parses the result cards.
+    /// Searches filmpalast.to via GET /search/title/keyword and parses the result cards
+    /// of the first page. (/?s=keyword is ignored by the site and answers with the front page.)
     /// </summary>
     public override async Task<List<SearchResult>> SearchAsync(string keyword, CancellationToken cancellationToken = default)
     {
-        var url = $"{SearchUrl}?s={Uri.EscapeDataString(keyword)}";
+        var url = $"{SearchUrl}/{Uri.EscapeDataString(keyword.Trim())}";
         Logger.LogDebug("filmpalast search: {Url}", url);
 
         var html = await FetchPageAsync(url, cancellationToken).ConfigureAwait(false);
