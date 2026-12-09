@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.7.2.0",
+        "changelog": "v1.7.2.0\n- Fix: FilmPalast and MegaKino downloads always failed with \"Provider VOE not available for language key 1, and no fallback found\" (#32, thanks @kinecio)\n- Fix: FilmPalast search listed the front page instead of the search results",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://github.com/SiroxCW/Jellyfin-AniWorld-Downloader/releases/download/v1.7.2.0/jellyfin-aniworld-downloader-v1.7.2.0.zip",
+        "checksum": "9dff1d2ed41f1160399d7708b3efa6f1",
+        "timestamp": "2026-12-09T19:00:27Z"
+      },
+      {
         "version": "1.7.1.0",
         "changelog": "v1.7.1.0\n- Fix: aniworld.to search, browsing and downloads broke after aniworld switched to the same site layout as s.to. Old aniworld links (/anime/stream/\u2026, /filme/film-N) still work\n- Fix: Filemoon downloads failed with \"Failed to decrypt Byse playback data\" after Filemoon changed its key format\n- Feature: Downloads wait instead of failing when aniworld.to or s.to show the server a captcha after many links in a short time. They re-check every 5 minutes and give up after 90 minutes (then use the Proxy Server setting)\n- Feature: Cover images are loaded through the Jellyfin server, so browsers no longer contact the streaming sites (on by default, #27, thanks @mochabyte0x)\n- Fix: Movies are saved as \"Title/Title.mkv\" so Jellyfin recognizes them. aniworld/s.to films use this layout too when a movie download path is set (#28)",
         "targetAbi": "10.11.0.0",
