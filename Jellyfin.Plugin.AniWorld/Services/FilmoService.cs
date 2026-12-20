@@ -234,8 +234,11 @@ public class FilmoService : StreamingSiteService
     /// <summary>
     /// Parses the provider chips from the movie page.
     /// ProvidersByLanguage maps language key → provider name → composite
-    /// "movieUrl|providerName"; the playback token is always re-fetched fresh
-    /// during the redirect exchange because it changes on every page load.
+    /// "movieUrl|languageKey|providerName"; the playback token is always
+    /// re-fetched fresh during the redirect exchange because it changes on
+    /// every page load. The language key is carried in the composite so the
+    /// exchange re-selects the chip for the chosen dub, not just any chip of
+    /// the chosen provider.
     /// </summary>
     public override async Task<EpisodeDetails> GetEpisodeDetailsAsync(string episodeUrl, CancellationToken cancellationToken = default)
     {
@@ -299,11 +302,12 @@ public class FilmoService : StreamingSiteService
                 details.ProvidersByLanguage[langKey] = providers;
             }
 
-            // Composite value: the movie URL plus the provider name. ResolveRedirectAsync
-            // re-fetches the page and uses a fresh token for this provider.
+            // Composite value: the movie URL, the selected language key, and the
+            // provider name. ResolveRedirectAsync re-fetches the page and uses a
+            // fresh token for this provider within the chosen language row.
             if (!providers.ContainsKey(provider))
             {
-                providers[provider] = $"{episodeUrl}|{provider}";
+                providers[provider] = $"{episodeUrl}|{langKey}|{provider}";
             }
         }
 
@@ -343,14 +347,17 @@ public class FilmoService : StreamingSiteService
     /// </summary>
     public override async Task<string> ResolveRedirectAsync(string redirectUrl, CancellationToken cancellationToken = default)
     {
-        var separator = redirectUrl.LastIndexOf('|');
-        if (separator < 0)
+        // Composite format: "{movieUrl}|{langKey}|{provider}". The movie URL never
+        // contains a '|', so the language key and provider are the last two segments.
+        var parts = redirectUrl.Split('|');
+        if (parts.Length < 3)
         {
             throw new InvalidOperationException($"Invalid filmo redirect value: {redirectUrl}");
         }
 
-        var movieUrl = redirectUrl[..separator];
-        var provider = redirectUrl[(separator + 1)..];
+        var provider = parts[^1];
+        var langKey = parts[^2];
+        var movieUrl = string.Join('|', parts[..^2]);
 
         // 1. Fresh movie page → CSRF token + fresh provider token
         var html = await FetchPageAsync(movieUrl, cancellationToken).ConfigureAwait(false);
@@ -361,7 +368,7 @@ public class FilmoService : StreamingSiteService
             throw new InvalidOperationException($"filmo.to page is missing its CSRF token: {movieUrl}");
         }
 
-        var providerToken = await GetProviderTokenAsync(html, provider, movieUrl, cancellationToken).ConfigureAwait(false);
+        var providerToken = await GetProviderTokenAsync(html, langKey, provider, movieUrl, cancellationToken).ConfigureAwait(false);
 
         // 2. Exchange provider token for a one-shot playback token
         var playbackToken = await ExchangePlaybackTokenAsync(
@@ -372,10 +379,14 @@ public class FilmoService : StreamingSiteService
     }
 
     /// <summary>
-    /// Finds the fresh data-p token of the given provider on an already-fetched movie page.
+    /// Finds the fresh data-p token of the given provider within the chosen
+    /// language row on an already-fetched movie page. A provider can appear in
+    /// more than one language row (e.g. both German and English Dub), so the
+    /// language key must be matched too — otherwise the first matching chip wins
+    /// and the wrong dub is downloaded.
     /// </summary>
     private async Task<string> GetProviderTokenAsync(
-        string html, string provider, string movieUrl, CancellationToken cancellationToken)
+        string html, string langKey, string provider, string movieUrl, CancellationToken cancellationToken)
     {
         var markers = new List<(int Index, string Lang)>();
         foreach (Match m in LangMarkerPattern.Matches(html))
@@ -397,9 +408,16 @@ public class FilmoService : StreamingSiteService
                     markerIndex++;
                 }
 
+                // Only consider chips in the language row the user selected.
+                if (!markers[markerIndex].Lang.Equals(langKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 var labelMatch = ChipLabelPattern.Match(chip.Value);
                 var chipProvider = MapProvider(labelMatch.Success ? labelMatch.Groups["label"].Value : null);
-                if (!chipProvider.Equals(provider, StringComparison.OrdinalIgnoreCase))
+                if (chipProvider == null ||
+                    !chipProvider.Equals(provider, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -413,7 +431,7 @@ public class FilmoService : StreamingSiteService
         }
 
         throw new InvalidOperationException(
-            $"Provider {provider} is no longer available on {movieUrl} (page may have changed)");
+            $"Provider {provider} is no longer available for language key {langKey} on {movieUrl} (page may have changed)");
     }
 
     /// <summary>
